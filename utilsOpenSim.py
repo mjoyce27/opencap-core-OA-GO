@@ -134,8 +134,9 @@ def runScaleTool(pathGenericSetupFile, pathGenericModel, subjectMass,
                       is not applied.'.format(meas.getName()))
     # Run scale tool.                      
     scaleTool.printToXML(pathOutputSetup)            
-    command = 'opensim-cmd -o error' + ' run-tool ' + pathOutputSetup
-    os.system(command)
+    # Use argv list so Windows paths with spaces work.
+    import subprocess
+    subprocess.run(['opensim-cmd', '-o', 'error', 'run-tool', pathOutputSetup], check=False)
     
     # Sanity check
     scaled_model = opensim.Model(pathOutputModel)
@@ -225,8 +226,9 @@ def runIKTool(pathGenericSetupFile, pathScaledModel, pathTRCFile,
     IKTool.set_report_marker_locations(False)
     IKTool.set_output_motion_file(pathOutputMotion)
     IKTool.printToXML(pathOutputSetup)
-    command = 'opensim-cmd -o error' + ' run-tool ' + pathOutputSetup
-    os.system(command)
+    # Use argv list so Windows paths with spaces work.
+    import subprocess
+    subprocess.run(['opensim-cmd', '-o', 'error', 'run-tool', pathOutputSetup], check=False)
     
     return pathOutputMotion, pathScaledModelWithoutPatella
     
@@ -360,8 +362,9 @@ def runIDTool(pathGenericSetupFileID, pathGenericSetupFileEL, pathGRFFile,
     IDTool.setResultsDir(pathOutputFolder)
     IDTool.setOutputGenForceFileName(IKFileName + '.sto')   
     IDTool.printToXML(pathOutputSetupID)   
-    command = 'opensim-cmd -o error' + ' run-tool ' + pathOutputSetupID
-    os.system(command)
+    # Use argv list so Windows paths with spaces work.
+    import subprocess
+    subprocess.run(['opensim-cmd', '-o', 'error', 'run-tool', pathOutputSetupID], check=False)
 
 # %% Might be outdated.
 def addOpenPoseMarkersTool(pathModel, adjustLocationHipAnkle=True, 
@@ -553,8 +556,9 @@ def runOpenPosePKTool(pathGenericSetupFile, pathModel, pathIKFile, timeRange,
         analysisSet.adoptAndAppend(cObj_iter)
     # Print setup files and run analysis.
     ATool.printToXML(pathOutputSetup) 
-    command = 'opensim-cmd -o error' + ' run-tool ' + pathOutputSetup
-    os.system(command)
+    # Use argv list so Windows paths with spaces work.
+    import subprocess
+    subprocess.run(['opensim-cmd', '-o', 'error', 'run-tool', pathOutputSetup], check=False)
     # Remove velocity and acceleration files.
     for CleanUp in glob.glob(pathOutputFolder + '/*.*'):
         if ((not CleanUp.endswith(".xml")) and 

@@ -19,7 +19,6 @@ from scipy.signal import sosfiltfilt, butter, find_peaks
 from scipy.interpolate import pchip_interpolate
 from scipy.spatial.transform import Rotation 
 from itertools import combinations
-from numpy.lib.stride_tricks import sliding_window_view
 import copy
 from utilsCameraPy3 import Camera, nview_linear_triangulations
 from utils import getOpenPoseMarkerNames, getOpenPoseFaceMarkers
@@ -27,10 +26,35 @@ from utils import numpy2TRC, rewriteVideos, delete_multiple_element,loadCameraPa
 from utils import makeRequestWithRetry
 from utilsAPI import getAPIURL
 
-from utilsAuth import getToken
+API_TOKEN = None
+API_URL = None
 
-API_TOKEN = getToken()
-API_URL = getAPIURL()
+
+def _get_api_url():
+    global API_URL
+    if API_URL:
+        return API_URL
+    API_URL = getAPIURL()
+    return API_URL
+
+
+def _get_api_token():
+    global API_TOKEN
+    if API_TOKEN:
+        return API_TOKEN
+    from utilsAuth import getToken
+    API_TOKEN = getToken()
+    return API_TOKEN
+
+
+def _auth_headers():
+    token = _get_api_token()
+    if not token:
+        raise RuntimeError(
+            "This operation requires an OpenCap API token. Set env var API_TOKEN "
+            "or unset OPENCAP_OFFLINE."
+        )
+    return {"Authorization": "Token {}".format(token)}
 
 # %%
 def download_file(url, file_name):
@@ -56,21 +80,30 @@ def video2Images(videoPath, nImages=12, tSingleImage=None, filePrefix='output', 
     # already written out?
     if not os.path.exists(os.path.join(outputFolder, filePrefix + '_0.jpg')) or not skipIfRun: 
         if tSingleImage is not None: # pop single image at time value
-            CMD = ('ffmpeg -loglevel error -skip_frame nokey -y -ss ' + str(tSingleImage) + ' -i ' + videoPath + 
-                   " -qmin 1 -q:v 1 -frames:v 1 -vf select='-eq(pict_type\,I)' " + 
-                   os.path.join(outputFolder,filePrefix + '0.png'))
-            os.system(CMD)
-            outImagePath = os.path.join(outputFolder,filePrefix + '0.png')
+            out_png = os.path.join(outputFolder, filePrefix + '0.png')
+            subprocess.run([
+                'ffmpeg', '-loglevel', 'error', '-skip_frame', 'nokey', '-y',
+                '-ss', str(tSingleImage), '-i', videoPath,
+                '-qmin', '1', '-q:v', '1', '-frames:v', '1',
+                '-vf', "select='-eq(pict_type,I)'",
+                out_png,
+            ], check=False)
+            outImagePath = out_png
            
         else: # pop multiple images from video
             lengthVideo = getVideoLength(videoPath)
             timeImageSamples = np.linspace(1,lengthVideo-1,nImages) # disregard first and last second
             for iFrame,t_image in enumerate(timeImageSamples):
-                CMD = ('ffmpeg -loglevel error -skip_frame nokey -ss ' + str(t_image) + ' -i ' + videoPath + 
-                       " -qmin 1 -q:v 1 -frames:v 1 -vf select='-eq(pict_type\,I)' " + 
-                       os.path.join(outputFolder,filePrefix) + '_' + str(iFrame) + '.jpg')
-                os.system(CMD)
-                outImagePath = os.path.join(outputFolder,filePrefix) + '0.jpg'
+                out_jpg = os.path.join(
+                    outputFolder, filePrefix + '_' + str(iFrame) + '.jpg')
+                subprocess.run([
+                    'ffmpeg', '-loglevel', 'error', '-skip_frame', 'nokey', '-y',
+                    '-ss', str(t_image), '-i', videoPath,
+                    '-qmin', '1', '-q:v', '1', '-frames:v', '1',
+                    '-vf', "select='-eq(pict_type,I)'",
+                    out_jpg,
+                ], check=False)
+                outImagePath = os.path.join(outputFolder, filePrefix) + '0.jpg'
                 
     return outImagePath
         
@@ -200,8 +233,8 @@ def computeAverageIntrinsics(session_path,trialIDs,CheckerBoardParams,nImages=25
     
     for trial_id in trialIDs:
         resp = makeRequestWithRetry('GET',
-                                    API_URL + "trials/{}/".format(trial_id),
-                                    headers = {"Authorization": "Token {}".format(API_TOKEN)})
+                                    _get_api_url() + "trials/{}/".format(trial_id),
+                                    headers=_auth_headers())
         trial = resp.json()
         camModels.append(trial['videos'][0]['parameters']['model'])
         trial_name = trial['name']
@@ -274,81 +307,6 @@ def generate3Dgrid(CheckerBoardParams):
     
     return objectp3d
 
-# codex implementation of this https://github.com/opencv/opencv/issues/22083#issuecomment-2354470395
-# to identify where the black corner is on an asymmetrical chessboard
-def warpChessboardToCanonicalView(img, corners, pattern, squareResolution=1):
-    width, height = pattern[:2]
-    canonicalCorners = np.array([
-        [0.5, 0.5],
-        [width - 0.5, 0.5],
-        [width - 0.5, height - 0.5],
-        [0.5, height - 0.5]
-    ])
-    canonicalCorners = (canonicalCorners + 0.5) * squareResolution - 0.5
-
-    imageCorners = corners[[0,
-                            width - 1,
-                            (height - 1) * width + width - 1,
-                            (height - 1) * width]].reshape(-1, 2)
-    homography, _ = cv2.findHomography(imageCorners,
-                                       canonicalCorners.reshape(-1, 2))
-    if homography is None:
-        return None
-
-    return cv2.warpPerspective(
-        img,
-        homography,
-        ((width + 1) * squareResolution, (height + 1) * squareResolution),
-        flags=cv2.INTER_NEAREST)
-
-
-def needsCornerOrderFlip(canonicalImage, squareResolution=1):
-    if canonicalImage.ndim == 3:
-        normalizedImage = (canonicalImage / 255.0).mean(-1)
-    else:
-        normalizedImage = canonicalImage / 255.0
-
-    normalizedImage = sliding_window_view(
-        normalizedImage, (squareResolution, squareResolution)).mean((-1, -2))
-
-    def signOfDeterminant(i, j):
-        return np.sign(normalizedImage[i, j] * normalizedImage[i + 1, j + 1] -
-                       normalizedImage[i, j + 1] * normalizedImage[i + 1, j])
-
-    height, width = normalizedImage.shape[:2]
-    cornerSigns = (
-        signOfDeterminant(0, 0),
-        signOfDeterminant(0, width - 2),
-        signOfDeterminant(height - 2, width - 2),
-        signOfDeterminant(height - 2, 0))
-
-    if sum(cornerSigns) != 0:
-        return None, "Pattern not identified correctly, or not an asymmetric pattern"
-
-    return cornerSigns[0] > 0, None
-
-
-def ensureCornerOrdering(img, corners, pattern, squareResolution=1):
-    # Requires an asymmetric pattern, i.e. exactly one pattern dimension is odd.
-    if (pattern[0] % 2 == 0) == (pattern[1] % 2 == 0):
-        return corners, False, "Cannot ensure SB checkerboard ordering without an asymmetric pattern"
-
-    canonicalImage = warpChessboardToCanonicalView(
-        img, corners, pattern, squareResolution=squareResolution)
-    if canonicalImage is None:
-        return corners, False, "Could not compute checkerboard homography"
-
-    needsFlip, errorMessage = needsCornerOrderFlip(
-        canonicalImage, squareResolution=squareResolution)
-    if errorMessage is not None:
-        return corners, False, errorMessage
-
-    if needsFlip:
-        print('flipped corners for extrinsics')
-        corners = corners[::-1]
-
-    return corners, True, None
-
 # %%
 def saveCameraParameters(filename,CameraParams):
     if not os.path.exists(os.path.dirname(filename)):
@@ -360,15 +318,6 @@ def saveCameraParameters(filename,CameraParams):
     
     return True
 
-def loadLidarIntrinsicMatrix(cameraMatrixPath):
-    intrinsicMat = np.loadtxt(cameraMatrixPath, delimiter=',')
-    if intrinsicMat.shape != (3, 3):
-        raise Exception("LiDAR camera_matrix.csv must contain a 3x3 matrix.")
-
-    intrinsicMat = intrinsicMat.astype(np.float64)
-    intrinsicMat[0, 2], intrinsicMat[1, 2] = intrinsicMat[1, 2], intrinsicMat[0, 2]
-    return intrinsicMat
-    
 #%% 
 def getVideoRotation(videoPath):
     
@@ -505,25 +454,6 @@ def calcExtrinsics(imageFileName, CameraParams, CheckerBoardParams,
                 grayColor, CheckerBoardParams['dimensions'],  
                 cv2.CALIB_CB_ADAPTIVE_THRESH) 
 
-    # Fallback: if the standard detector fails, try the SB variant (more robust to
-    # certain lighting/contrast conditions where adaptive thresholding struggles).
-    # Using ACCURACY|LARGER without EXHAUSTIVE to keep the fallback reasonably fast.
-    corners2_from_sb = False
-    if not ret:
-        ret_sb, corners_sb, _ = cv2.findChessboardCornersSBWithMeta(
-            grayColor, CheckerBoardParams['dimensions'],
-                cv2.CALIB_CB_ACCURACY | cv2.CALIB_CB_LARGER | cv2.CALIB_CB_EXHAUSTIVE)
-        if ret_sb:
-            ret = True
-            corners, orderingSuccess, orderingError = ensureCornerOrdering(
-                grayColor, corners_sb, CheckerBoardParams['dimensions'],
-                squareResolution=2)
-            if orderingSuccess:
-                corners2_from_sb = True
-            else:
-                print('Rejected SB checkerboard detection: ' + orderingError)
-                ret = False
-
     # If desired number of corners can be detected then, 
     # refine the pixel coordinates and display 
     # them on the images of checker board 
@@ -533,12 +463,8 @@ def calcExtrinsics(imageFileName, CameraParams, CheckerBoardParams,
   
         # Refining pixel coordinates 
         # for given 2d points. 
-        # SBWithMeta corners are already subpixel-accurate; skip cornerSubPix in that case.
-        if corners2_from_sb:
-            corners2 = corners / imageUpsampleFactor
-        else:
-            corners2 = cv2.cornerSubPix( 
-                grayColor, corners, (11, 11), (-1, -1), criteria) / imageUpsampleFactor
+        corners2 = cv2.cornerSubPix( 
+            grayColor, corners, (11, 11), (-1, -1), criteria) / imageUpsampleFactor
   
         twodpoints.append(corners2) 
   
@@ -1547,7 +1473,7 @@ def triangulateMultiviewVideo(CameraParamDict,keypointDict,imageScaleFactor=1,
                 inputRoot,inputExt = os.path.splitext(inputName)
                 
                 # Let's use mp4 since we write for the internet
-                outputFileName = inputRoot + '_syncd_' + camName + ".mp4 "# inputExt
+                outputFileName = inputRoot + '_synced_' + camName + '.mp4'
                 
                 thisStartFrame = startInd + startEndFrames[camName][0]
                 
@@ -1837,8 +1763,13 @@ def loadPklVideo(pklPath, videoFullPath, imageBasedTracker=False, poseDetector='
 
 # %%
 def popNeutralPoseImages(cameraDirectories, camerasToUse, tSingleImage,
-                         staticImagesFolderDir, trial_id, writeVideo = False):    
-    
+                         staticImagesFolderDir, trial_id,
+                         input_media_trial_name='neutral', writeVideo=False):
+    """
+    input_media_trial_name: folder under .../Cam*/InputMedia/ where trial videos
+    live (OpenCap web sessions often use 'neutral'; local datasets may use e.g. 'static').
+    """
+
     if camerasToUse[0] == 'all':
         cameras2Use = list(cameraDirectories.keys())
     else:
@@ -1847,9 +1778,10 @@ def popNeutralPoseImages(cameraDirectories, camerasToUse, tSingleImage,
     cameraDirectories_selectedCams = {}
     for iCam,cam in enumerate(cameras2Use):
         cameraDirectories_selectedCams[cam] = cameraDirectories[cam]                
-        videoPath = os.path.join(cameraDirectories_selectedCams[cam], 
-                                 'InputMedia', 'neutral', 
-                                 '{}_rotated.avi'.format(trial_id))
+        videoPath = os.path.join(
+            cameraDirectories_selectedCams[cam],
+            'InputMedia', input_media_trial_name,
+            '{}_rotated.avi'.format(trial_id))
         
         imagePath = video2Images(videoPath, tSingleImage=tSingleImage, 
                      filePrefix=(str(cam)+'_'), 
@@ -1872,9 +1804,12 @@ def popNeutralPoseImages(cameraDirectories, camerasToUse, tSingleImage,
             
             videoPath = os.path.join(videoFolder,'neutralVid_' + camName + '.mp4')   
             # Write a video from a single image
-            ffmpegCmd = ('ffmpeg -loglevel error -r 0.01 -loop 1 -i ' + imagePath + 
-                         ' -c:v libx264 -tune stillimage -preset  ultrafast -ss 00:00:00 -t 00:00:1   -c:a aac  -b:a 96k -pix_fmt yuv420p  -shortest ' 
-                         + videoPath + ' -y')
-            os.system(ffmpegCmd)
+            subprocess.run([
+                'ffmpeg', '-loglevel', 'error', '-r', '0.01', '-loop', '1',
+                '-i', imagePath,
+                '-c:v', 'libx264', '-tune', 'stillimage', '-preset', 'ultrafast',
+                '-ss', '00:00:00', '-t', '00:00:1', '-c:a', 'aac', '-b:a', '96k',
+                '-pix_fmt', 'yuv420p', '-shortest', '-y', videoPath,
+            ], check=False)
         
     return

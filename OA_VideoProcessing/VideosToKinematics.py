@@ -1,6 +1,6 @@
 """
 ---------------------------------------------------------------------------
-Edited from OpenCap: labValidationVideosToKinematics.py by Michelle Joyce
+Edited from OpenCap: labValidationVideosToKinematics.py 
 ---------------------------------------------------------------------------
 
 Copyright 2022 Stanford University and the Authors
@@ -45,11 +45,22 @@ from main import main
 from utils import importMetadata
 
 # %% User inputs
-# Enter the path to the folder of the data. 
-#   ...
-dataDir = os.path.normpath(r'G:\Shared drives\HIT\A_OA_GO\Data')
+# Path to the 'Data' folder. Trials are read from:
+#   <dataDir>/<subject>/<session>/Videos/<Cam>/InputMedia/<trial>/<trial>.<ext>
+dataDir = os.path.normpath(r'G:\Shared drives\HIT\A_OA-GO\Data')
 
-sessionNames = ['S01']
+# Subjects to process (folder names under <dataDir>).
+subjects = ['S15']
+
+# Sessions to process for every subject ('session_NearCams' and 'session_FarCams).
+sessions = ['session_NearCams']
+
+# Camera folders used for each session. The FIRST camera in each list is the
+# reference camera whose InputMedia folder is used to list the trials.
+sessionCameras = {
+    'session_NearCams': ['Cam1b', 'Cam2b', 'Cam3b'],
+    'session_FarCams':  ['Cam4b', 'Cam5b', 'Cam7b'],
+}
 
 # We only support OpenPose on Windows.
 poseDetectors = ['OpenPose']
@@ -87,61 +98,58 @@ restructure_copy_trimmed_mp4_only = True
 # (e.g. already have calibration).
 process_skip_extrinsics_trials = False
 
-for subject in sessionNames:
-    pathSubject = os.path.join(dataDir, subject)
-    pathVideos = os.path.join(pathSubject, 'Videos')    
-    for session in os.listdir(pathVideos):
-        if 'Session' not in session:
-            continue
-        pathSession = os.path.join(pathVideos, session)
-        pathSessionNew = os.path.join(dataDir, subject + '_' + session)
-        if os.path.exists(pathSessionNew) and not overwriteRestructuring:
-            continue
-        os.makedirs(pathSessionNew, exist_ok=True)
-        # Copy metadata
-        pathMetadata = os.path.join(pathSubject, 'sessionMetadata.yaml')
-        shutil.copy2(pathMetadata, pathSessionNew)
-        pathMetadataNew = os.path.join(pathSessionNew, 'sessionMetadata.yaml')
-        # Adjust model name
-        sessionMetadata = importMetadata(pathMetadataNew)
-        sessionMetadata['openSimModel'] = (
-            'LaiUhlrich2022')
-        with open(pathMetadataNew, 'w') as file:
-                yaml.dump(sessionMetadata, file)        
-        for cam in os.listdir(pathSession):
-            if "Cam" not in cam:
-                continue            
-            pathCam = os.path.join(pathSession, cam)
-            pathCamNew = os.path.join(pathSessionNew, 'Videos', cam)
-            pathInputMediaNew = os.path.join(pathCamNew, 'InputMedia')
-            # Copy videos.
-            for trial in os.listdir(pathCam):
-                pathTrial = os.path.join(pathCam, trial)
-                if not os.path.isdir(pathTrial):
-                    continue
-                pathTrialNew = os.path.join(pathInputMediaNew, trial)
-                os.makedirs(pathTrialNew, exist_ok=True)
-                if restructure_copy_trimmed_mp4_only:
-                    src_trimmed = os.path.join(
-                        pathTrial, trial + '_test.mp4')
-                    if not os.path.isfile(src_trimmed):
+for subject in subjects:
+    for session in sessions:
+        pathSubject = os.path.join(dataDir, subject)
+        pathVideos = os.path.join(pathSubject, session, 'Videos')
+        for session in os.listdir(pathVideos):
+            if 'Session' not in session:
+                continue
+            pathSession = os.path.join(pathVideos, session)
+            pathSessionNew = os.path.join(dataDir, subject + '_' + session)
+            if os.path.exists(pathSessionNew) and not overwriteRestructuring:
+                continue
+            os.makedirs(pathSessionNew, exist_ok=True)
+            # Copy metadata
+            pathMetadata = os.path.join(pathSubject, 'sessionMetadata.yaml')
+            shutil.copy2(pathMetadata, pathSessionNew)
+            pathMetadataNew = os.path.join(pathSessionNew, 'sessionMetadata.yaml')
+            # Adjust model name
+            sessionMetadata = importMetadata(pathMetadataNew)
+            sessionMetadata['openSimModel'] = (
+                'LaiUhlrich2022')
+            with open(pathMetadataNew, 'w') as file:
+                    yaml.dump(sessionMetadata, file)        
+            for cam in os.listdir(pathSession):
+                if "Cam" not in cam:
+                    continue            
+                pathCam = os.path.join(pathSession, cam)
+                pathCamNew = os.path.join(pathSessionNew, 'Videos', cam)
+                pathInputMediaNew = os.path.join(pathCamNew, 'InputMedia')
+                # Copy videos.
+                for trial in os.listdir(pathCam):
+                    pathTrial = os.path.join(pathCam, trial)
+                    if not os.path.isdir(pathTrial):
                         continue
-                    # Destination basename must be <trial>.<ext> so
-                    # .../InputMedia/<trial>/<trial> matches getVideoExtension.
-                    dst = os.path.join(pathTrialNew, trial + '.mp4')
-                    shutil.copy2(src_trimmed, dst)
-                else:
-                    pathVideo = os.path.join(pathTrial, trial + '.avi')
-                    shutil.copy2(pathVideo, os.path.join(pathTrialNew,
-                                                         trial + '.avi'))
-            # Copy camera parameters
-            pathParameters = os.path.join(pathCam, 
-                                          'cameraIntrinsicsExtrinsics.pickle')
-            shutil.copy2(pathParameters, pathCamNew)
-
-# %% Fixed settings.
-# Cameras used in the track setup.
-cam2sUse = { '3-cameras': ['Cam1b', 'Cam2b', 'Cam3b'] }
+                    pathTrialNew = os.path.join(pathInputMediaNew, trial)
+                    os.makedirs(pathTrialNew, exist_ok=True)
+                    if restructure_copy_trimmed_mp4_only:
+                        src_trimmed = os.path.join(
+                            pathTrial, trial + '_test.mp4')
+                        if not os.path.isfile(src_trimmed):
+                            continue
+                        # Destination basename must be <trial>.<ext> so
+                        # .../InputMedia/<trial>/<trial> matches getVideoExtension.
+                        dst = os.path.join(pathTrialNew, trial + '.mp4')
+                        shutil.copy2(src_trimmed, dst)
+                    else:
+                        pathVideo = os.path.join(pathTrial, trial + '.avi')
+                        shutil.copy2(pathVideo, os.path.join(pathTrialNew,
+                                                            trial + '.avi'))
+                # Copy camera parameters
+                pathParameters = os.path.join(pathCam, 
+                                            'cameraIntrinsicsExtrinsics.pickle')
+                shutil.copy2(pathParameters, pathCamNew)
 
 # # %% Functions for re-processing the data.
 def process_trial(trial_name=None, session_name=None, isDocker=False,
@@ -152,7 +160,7 @@ def process_trial(trial_name=None, session_name=None, isDocker=False,
                   resolutionPoseDetection='default', scaleModel=False,
                   bbox_thr=0.8, augmenter_model='v0.2', benchmark=False,
                   calibrationOptions=None, offset=True, dataDir=None,
-                  run_synchronization=False):
+                  run_synchronization=True):
 
     # Run main processing pipeline.
     main(session_name, trial_name, trial_name, cam2Use, intrinsicsFinalFolder,
@@ -166,27 +174,39 @@ def process_trial(trial_name=None, session_name=None, isDocker=False,
     return
 
 # %% Process trials.
-for count, sessionName in enumerate(sessionNames):    
-    # Get trial names.
-    pathCam0 = os.path.join(dataDir, 'Data', sessionName, 'Videos', 'Cam1b',
-                            'InputMedia')    
-    # Work around to re-order trials and have the extrinsics trial firs, and
+# main() builds the session folder as <dataDir>/<sessionName>, so the
+# session name passed to it is the relative path '<subject>/<session>'.
+sessionList = [(subject, session)
+               for subject in subjects for session in sessions]
+
+for count, (subject, session) in enumerate(sessionList):
+    sessionName = os.path.join(subject, session)
+    cam2Use = sessionCameras[session]
+    # Get trial names from the reference (first) camera.
+    pathCam0 = os.path.join(dataDir, sessionName, 'Videos',
+                            cam2Use[0], 'InputMedia')
+    if not os.path.isdir(pathCam0):
+        print('Skipping {}: {} not found.'.format(sessionName, pathCam0))
+        continue
+    print('=== Session {} ==='.format(sessionName))
+
+    # Work around to re-order trials and have the extrinsics trial first, and
     # the static second (if available).
     trials_tmp = os.listdir(pathCam0)
     trials_tmp = [t for t in trials_tmp if
                   os.path.isdir(os.path.join(pathCam0, t))]
     session_with_static = False
     for trial in trials_tmp:
-        if 'extrinsics' in trial.lower():                    
-            extrinsics_idx = trials_tmp.index(trial) 
-        if 'static' in trial.lower():                    
-            static_idx = trials_tmp.index(trial) 
-            session_with_static = True            
+        if 'extrinsics' in trial.lower():
+            extrinsics_idx = trials_tmp.index(trial)
+        if 'static' in trial.lower():
+            static_idx = trials_tmp.index(trial)
+            session_with_static = True
     trials = [trials_tmp[extrinsics_idx]]
     if session_with_static:
         trials.append(trials_tmp[static_idx])
         for trial in trials_tmp:
-            if ('static' not in trial.lower() and 
+            if ('static' not in trial.lower() and
                 'extrinsics' not in trial.lower()):
                 trials.append(trial)
     else:
@@ -199,9 +219,6 @@ for count, sessionName in enumerate(sessionNames):
     
     for poseDetector in poseDetectors:
         for cameraSetup in cameraSetups:
-            cam2Use = cam2sUse[cameraSetup]
-            
-                    
             # Process trial.
             for trial in trials:                
                 print('Processing {}'.format(trial))

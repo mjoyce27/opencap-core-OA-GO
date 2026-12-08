@@ -7,9 +7,13 @@ Created on Thu May  5 16:01:40 2022
 import requests
 from decouple import config
 import getpass
-import maskpass
 import os
 from utilsAPI import getAPIURL
+
+try:
+    import maskpass  # optional (mainly for Spyder IDE prompts)
+except ModuleNotFoundError:
+    maskpass = None
 
 API_URL = getAPIURL()
 
@@ -23,12 +27,19 @@ def getToken(saveEnvPath=None):
             
         except:
             try:
+                # Allow fully-offline workflows to avoid interactive prompts.
+                offline = os.environ.get("OPENCAP_OFFLINE", "").strip().lower() in {"1", "true", "yes", "y"}
+                if offline:
+                    raise Exception("OPENCAP_OFFLINE enabled; skipping login.")
+
                 # If spyder, use maskpass
                 isSpyder = 'SPY_PYTHONPATH' in os.environ
                 isPycharm = 'PYCHARM_HOSTED' in os.environ
                 print('Login with credentials used at app.opencap.ai.\nVisit the website to make an account if you do not have one.\n')
                 
                 if isSpyder:
+                    if maskpass is None:
+                        raise Exception('maskpass is required for Spyder password prompts but is not installed.')
                     un = maskpass.advpass(prompt="Enter Username:\n",ide=True)
                     pw = maskpass.advpass(prompt="Enter Password:\n",ide=True)
                 elif isPycharm:

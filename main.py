@@ -9,6 +9,7 @@
 
 import os 
 import glob
+from pickle import TRUE
 import numpy as np
 import yaml
 import traceback
@@ -26,8 +27,7 @@ from utilsChecker import triangulateMultiviewVideo
 from utilsChecker import writeTRCfrom3DKeypoints
 from utilsChecker import popNeutralPoseImages
 from utilsChecker import rotateIntrinsics
-from utilsChecker import loadLidarIntrinsicMatrix
-from utilsSync import synchronizeVideos
+from utilsSync import synchronizeVideos, loadPresynchronizedVideosAndFilter, loadPresynchronizedVideos
 from utilsDetector  import runPoseDetector
 from utilsAugmenter import augmentTRC
 from utilsOpenSim import runScaleTool, getScaleTimeRange, runIKTool, generateVisualizerJson
@@ -45,15 +45,14 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
          filter_frequency='default', overwriteFilterFrequency=False,
          scaling_setup='upright_standing_pose', overwriteScalingSetup=False,
          overwriteCamerasToUse=False, syncVer=None,
-         useLidarIntrinsics=False,):
+         runSynchronization=False):
 
     # %% High-level settings.
     # Camera calibration.
     runCameraCalibration = True
     # Pose detection.
     runPoseDetection = True
-    # Video Synchronization.
-    runSynchronization = True
+    runSynchronization = bool(runSynchronization)
     # Triangulation.
     runTriangulation = True
     # Marker augmentation.
@@ -85,15 +84,28 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
         runTriangulation =  False
         runMarkerAugmentation = False
         runOpenSimPipeline = False
+
+    # With runSynchronization=False, loadPresynchronizedVideosAndFilter() runs
+    # after OpenPose (when runPoseDetection=True) and skips time-shift sync.
+    if runTriangulation and not runSynchronization and not runPoseDetection:
+        raise RuntimeError(
+            "Triangulation needs 2D keypoints. Enable runPoseDetection, or set "
+            "runSynchronization=True, or disable runTriangulation."
+        )
         
     # %% Paths and metadata. This gets defined through web app.
     baseDir = os.path.dirname(os.path.abspath(__file__))
-    if dataDir is None:
+    user_session_root = dataDir
+    if user_session_root is None:
         dataDir = getDataDirectory(isDocker)
-    if 'dataDir' not in locals():
-        sessionDir = os.path.join(baseDir, 'Data', sessionName)
+        sessionDir = os.path.normpath(os.path.join(dataDir, sessionName))
     else:
-        sessionDir = os.path.join(dataDir, 'Data', sessionName)
+        sessionDir = os.path.normpath(os.path.join(user_session_root, sessionName))
+        if not os.path.exists(os.path.join(sessionDir, 'sessionMetadata.yaml')):
+            parent_dir = os.path.normpath(os.path.join(user_session_root, os.pardir))
+            alt_session_dir = os.path.normpath(os.path.join(parent_dir, sessionName))
+            if os.path.exists(os.path.join(alt_session_dir, 'sessionMetadata.yaml')):
+                sessionDir = alt_session_dir
     sessionMetadata = importMetadata(os.path.join(sessionDir,
                                                   'sessionMetadata.yaml'))
     
@@ -205,12 +217,8 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
         cameraDirectories = {}
         cameraModels = {}
         for pathCam in glob.glob(os.path.join(sessionDir, 'Videos', 'Cam*')):
-            if os.name == 'nt': # windows
-                camName = pathCam.split('\\')[-1]
-            elif os.name == 'posix': # ubuntu
-                camName = pathCam.split('/')[-1]
-            cameraDirectories[camName] = os.path.join(sessionDir, 'Videos',
-                                                      pathCam)
+            camName = os.path.basename(pathCam.rstrip('/\\'))
+            cameraDirectories[camName] = pathCam
             cameraModels[camName] = sessionMetadata['iphoneModel'][camName]        
         
         # Get cameras' intrinsics and extrinsics.     
@@ -219,14 +227,10 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
         loadedCamParams = {}
         for camName in cameraDirectories:
             camDir = cameraDirectories[camName]
-            lidarIntrinsicPath = os.path.join(camDir, 'InputMedia', trialName,
-                                              'camera_matrix.csv')
-            hasLidarIntrinsics = (
-                useLidarIntrinsics and os.path.exists(lidarIntrinsicPath))
             # Intrinsics ######################################################
             # Intrinsics and extrinsics already exist for this session.
             if os.path.exists(
-                    os.path.join(camDir,"cameraIntrinsicsExtrinsics.pickle")) and not hasLidarIntrinsics:
+                    os.path.join(camDir,"cameraIntrinsicsExtrinsics.pickle")):
                 logging.info("Load extrinsics for {} - already existing".format(
                     camName))
                 CamParams = loadCameraParameters(
@@ -246,10 +250,7 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
                 if os.path.exists(permIntrinsicDir):
                     CamParams = loadCameraParameters(
                         os.path.join(permIntrinsicDir,
-                                      'cameraIntrinsics.pickle'))
-                    if hasLidarIntrinsics:
-                        CamParams['intrinsicMat'] = loadLidarIntrinsicMatrix(lidarIntrinsicPath)
-                        logging.info("Using LiDAR camera_matrix.csv intrinsics for {}".format(camName))
+                                      'cameraIntrinsics.pickle'))                    
                 # Intrinsics do not exist throw an error. Eventually the
                 # webapp will give you the opportunity to compute them.
                 
@@ -419,7 +420,28 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
                     data collection and https://www.opencap.ai/troubleshooting for 
                     potential causes for a failed trial."""
                 raise Exception(exception, traceback.format_exc())
-                
+
+    elif runPoseDetection:
+        # OpenPose just ran; load pkls without running synchronizeVideos().
+        logging.info(
+            "Skipping synchronization - assuming videos are already synchronized")
+
+        try:
+            keypoints2D, confidence, keypointNames, frameRate, nansInOut, startEndFrames, cameras2Use = (
+                loadPresynchronizedVideosAndFilter( # End up removing this filtering
+                cameraDirectories, trialRelativePath, poseDetectorDirectory,
+                undistortPoints=True, CamParamDict=CamParamDict,
+                filtFreqs=filtFreqs, confidenceThreshold=0.4,
+                imageBasedTracker=False, cams2Use=camerasToUse_c,
+                poseDetector=poseDetector, trialName=trialName,
+                resolutionPoseDetection=resolutionPoseDetection))
+        except Exception as e:
+            if len(e.args) == 2:
+                raise Exception(e.args[0], e.args[1])
+            elif len(e.args) == 1:
+                exception = "Loading pre-synchronized data failed."
+                raise Exception(exception, traceback.format_exc())
+
     # Note: this should not be necessary, because we prevent reprocessing the neutral trial
     # with not all cameras, but keeping it in there in case we would want to.
     if calibrationOptions is not None:
@@ -576,7 +598,8 @@ def main(sessionName, trialName, trial_id, cameras_to_use=['all'],
             os.makedirs(staticImagesFolderDir, exist_ok=True)
             popNeutralPoseImages(cameraDirectories, cameras2Use, 
                                  timeRange4Scaling[0], staticImagesFolderDir,
-                                 trial_id, writeVideo = True)   
+                                 trial_id, input_media_trial_name=trialName,
+                                 writeVideo=True)   
             pathOutputIK = pathScaledModel[:-5] + '.mot'
             pathModelIK = pathScaledModel
         

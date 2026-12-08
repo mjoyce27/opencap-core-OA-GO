@@ -6,8 +6,31 @@ import numpy as np
 import json
 import sys
 import time
+import subprocess
+import shlex
+import tempfile
 
 from decouple import config
+
+
+def _split_extra_args(cmd_hr):
+    """Split a free-form ' --flag value ...' string into argv tokens.
+
+    On Windows we use shlex.split(posix=False), which preserves wrapping
+    quotes inside each token (e.g. '"-1x1008"' instead of '-1x1008').
+    OpenPose then rejects that as "Invalid resolution format". Strip a
+    single pair of surrounding quotes from each token to make argv
+    construction robust regardless of how cmd_hr was written.
+    """
+    if not cmd_hr or not str(cmd_hr).strip():
+        return []
+    tokens = shlex.split(cmd_hr.strip(), posix=False)
+    cleaned = []
+    for tok in tokens:
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
+        cleaned.append(tok)
+    return cleaned
 
 from utils import getOpenPoseMarkerNames, getMMposeMarkerNames, getVideoExtension
 from utilsChecker import getVideoRotation
@@ -81,6 +104,28 @@ def runOpenPoseVideo(cameraDirectory,fileName,pathOpenPose, trialName,
     os.makedirs(pathOutputVideo, exist_ok=True)
     os.makedirs(pathOutputJsons, exist_ok=True)
     os.makedirs(pathOutputPkl, exist_ok=True)
+
+    # On Windows, OpenPose can fail to open per-frame JSON output files for two
+    # reasons that both matter for high-resolution / multi-scale runs on a
+    # Google Drive "Shared drives" path:
+    #   1) Long output paths (OpenPose's internal file-open buffers can choke
+    #      well below the 260-char MAX_PATH, especially with the deep folder
+    #      names like "OutputJsons_1x1008_4scales\static").
+    #   2) Google Drive's file-stream sync layer holding short-lived locks on
+    #      newly created files. With 4 scales the per-frame work takes long
+    #      enough that Drive often grabs the directory while OpenPose is trying
+    #      to write the next JSON, producing "Json file ... could not be opened".
+    # We delete the JSONs after packing them into a pickle anyway, so on Windows
+    # always redirect them to a short local temp dir on C:\ to avoid both
+    # issues. Non-Windows hosts keep the original behavior.
+    use_temp_json_dir = (os.name == 'nt')
+    if use_temp_json_dir:
+        tmp_root = tempfile.mkdtemp(prefix="opencap_op_")
+        pathOutputJsons_run = tmp_root
+        pathJsonDir_to_delete = tmp_root
+    else:
+        pathOutputJsons_run = pathOutputJsons
+        pathJsonDir_to_delete = pathJsonDir
     
     # Get number of frames.
     thisVideo = cv2.VideoCapture(videoFullPath)
@@ -92,19 +137,15 @@ def runOpenPoseVideo(cameraDirectory,fileName,pathOpenPose, trialName,
     trialPath, _ = os.path.splitext(fileName)        
     fileName = trialPath + "_rotated.avi"
     pathVideoRot = os.path.normpath(os.path.join(cameraDirectory, fileName))
-    cmd_fr = ' '
-    # frameRate = np.round(thisVideo.get(cv2.CAP_PROP_FPS))
-    # if frameRate > 60.0: # previously downsampled for efficiency
-    #     cmd_fr = ' -r 60 '
-    #     frameRate = 60.0  
-    CMD = "ffmpeg -loglevel error -y -i {}{}-q 0 {}".format(
-        videoFullPath, cmd_fr, pathVideoRot)
-        
+    video_in_raw = videoFullPath
+    if not os.path.exists(pathVideoRot):
+        subprocess.run(
+            ['ffmpeg', '-loglevel', 'error', '-y', '-i', video_in_raw,
+             '-q', '0', pathVideoRot],
+            check=False,
+        )
     videoFullPath = pathVideoRot
     trialPrefix = trialPrefix + "_rotated"
-    
-    if not os.path.exists(pathVideoRot):
-        os.system(CMD)
 
     # Run OpenPose if this file doesn't exist in outputs
     ppPklPath = os.path.join(pathOutputPkl, trialPrefix + '_pp.pkl')    
@@ -113,13 +154,14 @@ def runOpenPoseVideo(cameraDirectory,fileName,pathOpenPose, trialName,
         command = runOpenPoseCMD(
             pathOpenPose, resolutionPoseDetection, cameraDirectory,
             fileName, openposeJsonDir, pathOutputVideo, trialPrefix,
-            generateVideo, videoFullPath, pathOutputJsons)
+            generateVideo, videoFullPath, pathOutputJsons_run)
         
         if not pathOpenPose == "docker":
             os.chdir(c_path)            
         # Get number of frames output video. We count the number of jsons, as
-        # videos are not written on server.
-        nFrameOut = len([f for f in os.listdir(pathOutputJsons) 
+        # videos are not written on server. Use the actual write directory
+        # (which may be a local temp dir on Windows).
+        nFrameOut = len([f for f in os.listdir(pathOutputJsons_run) 
                          if f.endswith('.json')])
         # At high resolution, sometimes OpenPose does not process the full
         # video, let's check here and try max 5 times. If still bad, then raise
@@ -134,11 +176,11 @@ def runOpenPoseVideo(cameraDirectory,fileName,pathOpenPose, trialName,
                                          cameraDirectory, fileName, 
                                          openposeJsonDir, pathOutputVideo,
                                          trialPrefix, generateVideo,
-                                         videoFullPath, pathOutputJsons)
+                                         videoFullPath, pathOutputJsons_run)
 
                 if not pathOpenPose == "docker":
                     os.chdir(c_path)
-                nFrameOut = len([f for f in os.listdir(pathOutputJsons) 
+                nFrameOut = len([f for f in os.listdir(pathOutputJsons_run) 
                                  if f.endswith('.json')])
                 if countFrames > 4:
                     print('# frames in {} - # frames out {}'.format(nFrameIn,
@@ -147,10 +189,10 @@ def runOpenPoseVideo(cameraDirectory,fileName,pathOpenPose, trialName,
                 countFrames += 1
             
         # Gather data from jsons in pkl file.    
-        saveJsonsAsPkl(pathOutputJsons, ppPklPath, trialPrefix)
+        saveJsonsAsPkl(pathOutputJsons_run, ppPklPath, trialPrefix)
         
         # Delete jsons
-        shutil.rmtree(pathJsonDir)
+        shutil.rmtree(pathJsonDir_to_delete)
         
     return
         
@@ -166,23 +208,35 @@ def runOpenPoseCMD(pathOpenPose, resolutionPoseDetection, cameraDirectory,
         horizontal = False
     
     command = None
+    # Note: do NOT wrap values in literal " quotes here. Below we use
+    # shlex.split(..., posix=False), which would keep those quotes inside the
+    # token and cause OpenPose to reject e.g. "-1x1008" with
+    # "Invalid resolution format". _split_extra_args strips them as a safety
+    # net, but cleaner to just not put them in.
     if resolutionPoseDetection == 'default':
         cmd_hr = ' '
+    elif resolutionPoseDetection == '1x1008':
+        cmd_hr = ' --net_resolution -1x1008 '
     elif resolutionPoseDetection == '1x1008_4scales':
         if horizontal:
-            cmd_hr = ' --net_resolution "1008x-1" --scale_number 4 --scale_gap 0.25 '
+            cmd_hr = ' --net_resolution -1x1008 --scale_number 4 --scale_gap 0.25 '
         else:
-            cmd_hr = ' --net_resolution "-1x1008" --scale_number 4 --scale_gap 0.25 '
+            cmd_hr = ' --net_resolution 1008x-1 --scale_number 4 --scale_gap 0.25 '
     elif resolutionPoseDetection == '1x736':
         if horizontal:
-            cmd_hr = ' --net_resolution "736x-1" '
+            cmd_hr = ' --net_resolution 736x-1 '
         else:
-            cmd_hr = ' --net_resolution "-1x736" '  
+            cmd_hr = ' --net_resolution -1x736 '
     elif resolutionPoseDetection == '1x736_2scales':
         if horizontal:
-            cmd_hr = ' --net_resolution "-1x736" --scale_number 2 --scale_gap 0.75 '
+            cmd_hr = ' --net_resolution -1x736 --scale_number 2 --scale_gap 0.75 '
         else:
-            cmd_hr = ' --net_resolution "736x-1" --scale_number 2 --scale_gap 0.75 '
+            cmd_hr = ' --net_resolution 736x-1 --scale_number 2 --scale_gap 0.75 '
+    else:
+        raise ValueError(
+            'Unknown resolutionPoseDetection {!r}; expected one of: default, '
+            '1x1008, 1x1008_4scales, 1x736, 1x736_2scales'.format(
+                resolutionPoseDetection))
         
     if config("DOCKERCOMPOSE", cast=bool, default=False):
         vid_path_tmp = "/data/tmp-video.mov"
@@ -217,24 +271,54 @@ def runOpenPoseCMD(pathOpenPose, resolutionPoseDetection, cameraDirectory,
                 raise Exception(exception, exception)   
             
     elif pathOpenPose == "docker":
-        
-        command = "docker run --gpus=1 -v {}:/openpose/data stanfordnmbl/openpose-gpu\
-            /openpose/build/examples/openpose/openpose.bin\
-            --video /openpose/data/{}\
-            --display 0\
-            --write_json /openpose/data/{}\
-            --render_pose 0{}".format(cameraDirectory, fileName,
-                                        openposeJsonDir, cmd_hr)
+        cam_abs = os.path.abspath(cameraDirectory)
+        extra = _split_extra_args(cmd_hr)
+        docker_cmd = [
+            'docker', 'run', '--gpus=1',
+            '-v', cam_abs + ':/openpose/data',
+            'stanfordnmbl/openpose-gpu',
+            '/openpose/build/examples/openpose/openpose.bin',
+            '--video', '/openpose/data/' + fileName.replace('\\', '/'),
+            '--display', '0',
+            '--write_json', '/openpose/data/' + openposeJsonDir.replace('\\', '/'),
+            '--render_pose', '0',
+        ] + extra
+        r = subprocess.run(docker_cmd, check=False)
+        if r.returncode != 0:
+            raise Exception(
+                "OpenPose (docker) failed. See console output above.",
+                f"Command: {' '.join(docker_cmd)}",
+            )
+        command = None
     else:
-        os.chdir(pathOpenPose)
-        pathVideoOut = os.path.join(pathOutputVideo,
-                                    trialPrefix + 'withKeypoints.avi')
+        pathVideoOut = os.path.normpath(os.path.join(
+            pathOutputVideo, trialPrefix + 'withKeypoints.avi'))
+        exe = os.path.normpath(os.path.join(pathOpenPose, 'bin', 'OpenPoseDemo.exe'))
+        video_arg = os.path.normpath(videoFullPath)
+        json_arg = os.path.normpath(pathOutputJsons)
+        extra = _split_extra_args(cmd_hr)
         if not generateVideo:
-            command = ('bin\OpenPoseDemo.exe --video {} --write_json {} --render_threshold 0.5 --display 0 --render_pose 0{}'.format(
-                videoFullPath, pathOutputJsons, cmd_hr))
+            args = [
+                exe, '--video', video_arg, '--write_json', json_arg,
+                '--render_threshold', '0.5', '--display', '0', '--render_pose', '0',
+            ] + extra
         else:
-            command = ('bin\OpenPoseDemo.exe --video {} --write_json {} --render_threshold 0.5 --display 0{}--write_video {}'.format(
-                videoFullPath, pathOutputJsons, cmd_hr, pathVideoOut))
+            args = [
+                exe, '--video', video_arg, '--write_json', json_arg,
+                '--render_threshold', '0.5', '--display', '0',
+            ] + extra + ['--write_video', pathVideoOut]
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(pathOpenPose)
+            r = subprocess.run(args, check=False)
+            if r.returncode != 0:
+                raise Exception(
+                    "OpenPose failed. See console output above.",
+                    f"Command: {' '.join(args)}",
+                )
+        finally:
+            os.chdir(prev_cwd)
+        command = None
 
     if command:
         os.system(command)
@@ -277,19 +361,16 @@ def runMMposeVideo(
     # unrotates it. 
     trialPath, _ = os.path.splitext(fileName)        
     fileName = trialPath + "_rotated.avi"
-    pathVideoRot = os.path.normpath(os.path.join(cameraDirectory, fileName))  
-    cmd_fr = ' '
-    # if frameRate > 60.0:
-    #     cmd_fr = ' -r 60 '
-    #     frameRate = 60.0  
-    CMD = "ffmpeg -loglevel error -y -i {}{}-q 0 {}".format(
-        videoFullPath, cmd_fr, pathVideoRot)
-        
+    pathVideoRot = os.path.normpath(os.path.join(cameraDirectory, fileName))
+    video_in_raw = videoFullPath
+    if not os.path.exists(pathVideoRot):
+        subprocess.run(
+            ['ffmpeg', '-loglevel', 'error', '-y', '-i', video_in_raw,
+             '-q', '0', pathVideoRot],
+            check=False,
+        )
     videoFullPath = pathVideoRot
     trialPrefix = trialPrefix + "_rotated"
-    
-    if not os.path.exists(pathVideoRot):
-        os.system(CMD)
  
     pklPath = os.path.join(pathOutputPkl, trialPrefix + '.pkl')
     ppPklPath = os.path.join(pathOutputPkl, trialPrefix + '_pp.pkl')
